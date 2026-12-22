@@ -91,55 +91,61 @@ class _POINT(ctypes.Structure):
 
 
 def build_tray_ico_bytes(size: int = 32) -> bytes:
-    """Генерирует иконку vugla (.ico, 32x32 RGBA): виджет в правом верхнем углу."""
+    """Генерирует иконку vugla (.ico, RGBA): тёмная плитка, акцентная шкала и белая «v».
+
+    Та же геометрия, что и в tools/make_brand.py (вариант B), только без Pillow:
+    3x3 суперсэмплинг даёт гладкие края и на 16 px, и на 32 px.
+    """
+    ss = 3
+    tile_top, tile_bot = (38, 45, 58), (17, 20, 27)
+    accent, track, white = (96, 205, 255), (78, 90, 112), (246, 249, 253)
+    v_pts = ((0.35, 0.36), (0.50, 0.65), (0.65, 0.36))
+
+    def rrect_dist(x: float, y: float, half: float, r: float) -> float:
+        qx, qy = abs(x - 0.5) - (half - r), abs(y - 0.5) - (half - r)
+        return math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - r
+
+    def seg_dist(x: float, y: float, a: tuple, b: tuple) -> float:
+        abx, aby = b[0] - a[0], b[1] - a[1]
+        t = max(0.0, min(1.0, ((x - a[0]) * abx + (y - a[1]) * aby) / (abx * abx + aby * aby)))
+        return math.hypot(x - (a[0] + abx * t), y - (a[1] + aby * t))
+
+    def in_arc(x: float, y: float, a0: float, a1: float, half_w: float) -> bool:
+        dx, dy = x - 0.5, y - 0.5
+        if abs(math.hypot(dx, dy) - 0.273) > half_w:
+            return False
+        ang = math.degrees(math.atan2(dy, dx))
+        return a0 <= ang <= a1
+
     pixels = bytearray()
-    center = (size - 1) / 2.0
-    outer_r = size * 0.45
-
-    # Координаты мини-виджета в правом верхнем углу и уголка-рамки вокруг него.
-    wx1, wx2 = size * 0.46, size * 0.84
-    wy1, wy2 = size * 0.16, size * 0.54
-    corner_r = 2.0
-
     # BMP в ICO хранится снизу вверх (bottom-up), в формате BGRA.
     for y in range(size - 1, -1, -1):
         for x in range(size):
-            dx = abs(x - center)
-            dy = abs(y - center)
-
-            in_outer = max(dx, dy) <= outer_r and (
-                max(dx - (outer_r - 5), 0.0) ** 2 + max(dy - (outer_r - 5), 0.0) ** 2 <= 25.0
-            )
-            if not in_outer:
+            acc = [0.0, 0.0, 0.0]
+            alpha = 0.0
+            for sy in range(ss):
+                for sx in range(ss):
+                    u = (x + (sx + 0.5) / ss) / size
+                    v = (y + (sy + 0.5) / ss) / size
+                    if rrect_dist(u, v, 0.5, 0.113) > 0.0:
+                        continue
+                    col = [tile_top[i] + (tile_bot[i] - tile_top[i]) * v for i in range(3)]
+                    if in_arc(u, v, -30.0, 210.0, 0.027):
+                        col = list(track)
+                    if in_arc(u, v, -30.0, 70.0, 0.027):
+                        col = list(accent)
+                    if min(seg_dist(u, v, v_pts[0], v_pts[1]),
+                           seg_dist(u, v, v_pts[1], v_pts[2])) <= 0.036:
+                        col = list(white)
+                    for i in range(3):
+                        acc[i] += col[i]
+                    alpha += 1.0
+            n = float(ss * ss)
+            if alpha <= 0.0:
                 pixels.extend((0, 0, 0, 0))
                 continue
-
-            # Мини-карточка виджета в правом верхнем углу (#60CDFF)
-            in_widget = (
-                wx1 <= x <= wx2
-                and wy1 <= y <= wy2
-                and (
-                    (x >= wx1 + corner_r or y >= wy1 + corner_r or math.hypot(x - (wx1 + corner_r), y - (wy1 + corner_r)) <= corner_r)
-                    and (x <= wx2 - corner_r or y >= wy1 + corner_r or math.hypot(x - (wx2 - corner_r), y - (wy1 + corner_r)) <= corner_r)
-                    and (x >= wx1 + corner_r or y <= wy2 - corner_r or math.hypot(x - (wx1 + corner_r), y - (wy2 - corner_r)) <= corner_r)
-                    and (x <= wx2 - corner_r or y <= wy2 - corner_r or math.hypot(x - (wx2 - corner_r), y - (wy2 - corner_r)) <= corner_r)
-                )
-            )
-            # Деликатная рамка экрана вдоль левого/нижнего края, подчёркивающая «угол»
-            in_frame = (
-                (abs(x - size * 0.20) <= 0.8 and size * 0.20 <= y <= size * 0.80)
-                or (abs(y - size * 0.80) <= 0.8 and size * 0.20 <= x <= size * 0.80)
-            )
-
-            if in_widget:
-                # Светло-голубой акцент #60CDFF (BGRA -> 255, 205, 96, 255)
-                pixels.extend((255, 205, 96, 255))
-            elif in_frame:
-                # Светлый уголок #7A869A (BGRA -> 154, 134, 122, 255)
-                pixels.extend((154, 134, 122, 255))
-            else:
-                # Тёмно-графитовый фон #1C1F26 (BGRA -> 38, 31, 28, 255)
-                pixels.extend((38, 31, 28, 255))
+            a = int(round(255.0 * alpha / n))
+            pixels.extend((int(acc[2] / n), int(acc[1] / n), int(acc[0] / n), a))
 
     and_mask_row = ((size + 31) // 32) * 4
     and_mask = b"\x00" * (and_mask_row * size)
