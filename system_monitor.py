@@ -20,6 +20,17 @@ from typing import Any
 CREATE_NO_WINDOW = 0x08000000
 DRIVE_FIXED = 3
 
+# Пороги отрицательного кэша: дорогие внешние источники (nvidia-smi, PowerShell+WMI)
+# не должны опрашиваться каждую секунду, если их нет в системе.
+GPU_SMI_TTL = 5.0
+GPU_SMI_MAX_FAILURES = 3
+WMI_MAX_FAILURES = 2
+DISK_TTL = 5.0
+
+# Префикс резервного названия RAM: виджет сверяется с ним, чтобы подставить
+# локализованный ярлык. Держим константой, а не «магической» строкой в двух местах.
+RAM_FALLBACK_PREFIX = "Оперативная память ("
+
 _SMBIOS_MEM_TYPES = {
     20: "DDR",
     21: "DDR2",
@@ -202,7 +213,7 @@ def read_cpu_name() -> str:
 def parse_wmi_ram_info(rows: list[dict[str, Any]], total_gb: float) -> str:
     """Форматирует подробное описание RAM из записей Win32_PhysicalMemory."""
     if not rows:
-        return f"Оперативная память ({total_gb:.0f} ГБ)"
+        return f"{RAM_FALLBACK_PREFIX}{total_gb:.0f} ГБ)"
 
     mem_types: list[str] = []
     speeds: list[int] = []
@@ -255,6 +266,11 @@ class _NvmlReader:
                 return
             handle = ctypes.c_void_p()
             if lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle)) != 0:
+                # NVML уже инициализирован: иначе останется висеть до выхода процесса.
+                try:
+                    lib.nvmlShutdown()
+                except OSError:
+                    pass
                 return
             name_buf = ctypes.create_string_buffer(96)
             gpu_name = "NVIDIA GPU"
@@ -321,11 +337,16 @@ class SystemMonitor:
         self._last_temp_check = 0.0
         self._cached_cpu_temp: tuple[float | None, str | None] = (None, None)
         self._wmi_blocked = False
+        self._wmi_failures = 0
         self._cpu_name = read_cpu_name()
         _, _, total_ram_gb = self._read_ram()
-        self._ram_name = f"Оперативная память ({total_ram_gb:.0f} ГБ)"
+        self._ram_name = f"{RAM_FALLBACK_PREFIX}{total_ram_gb:.0f} ГБ)"
         self._last_disk_check = 0.0
         self._cached_disks: list[DiskInfo] = []
+        self._disks_cached = False
+        self._last_smi_check = 0.0
+        self._cached_smi_gpu: dict[str, Any] | None = None
+        self._smi_failures = 0
         threading.Thread(
             target=self._probe_ram_name_async, args=(total_ram_gb,), daemon=True
         ).start()
@@ -354,7 +375,7 @@ class SystemMonitor:
 
     def _read_disks(self) -> list[DiskInfo]:
         now = time.monotonic()
-        if self._cached_disks and now - self._last_disk_check < 5.0:
+        if self._disks_cached and now - self._last_disk_check < DISK_TTL:
             return self._cached_disks
         self._last_disk_check = now
 
@@ -389,6 +410,7 @@ class SystemMonitor:
                 )
             )
         self._cached_disks = disks
+        self._disks_cached = True
         return disks
 
     def _read_cpu_times(self) -> tuple[int, int, int]:
@@ -417,6 +439,17 @@ class SystemMonitor:
         return (percent, used_gb, total_gb)
 
     def _read_gpu_via_smi(self) -> dict[str, Any] | None:
+        # Запуск nvidia-smi стоит сотни миллисекунд, поэтому результат кэшируется,
+        # а после серии неудач источник считается недоступным полностью.
+        if self._smi_failures >= GPU_SMI_MAX_FAILURES:
+            return self._cached_smi_gpu
+        now = time.monotonic()
+        if (
+            self._cached_smi_gpu is not None
+            and now - self._last_smi_check < GPU_SMI_TTL
+        ):
+            return self._cached_smi_gpu
+        self._last_smi_check = now
         try:
             res = subprocess.run(
                 [
@@ -430,13 +463,16 @@ class SystemMonitor:
                 creationflags=CREATE_NO_WINDOW,
             )
             if res.returncode != 0 or not res.stdout.strip():
-                return None
+                self._smi_failures += 1
+                return self._cached_smi_gpu
             parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
             if len(parts) < 5:
-                return None
+                self._smi_failures += 1
+                return self._cached_smi_gpu
             used_mb = float(parts[2])
             total_mb = float(parts[3])
-            return {
+            self._smi_failures = 0
+            self._cached_smi_gpu = {
                 "gpu_name": parts[0],
                 "gpu_util_percent": float(parts[1]),
                 "gpu_vram_used_mb": used_mb,
@@ -444,8 +480,10 @@ class SystemMonitor:
                 "gpu_vram_percent": (used_mb / total_mb * 100.0) if total_mb > 0 else 0.0,
                 "gpu_temp_c": float(parts[4]),
             }
+            return self._cached_smi_gpu
         except (OSError, ValueError, subprocess.SubprocessError):
-            return None
+            self._smi_failures += 1
+            return self._cached_smi_gpu
 
     def _read_cpu_temp_lhm(self) -> float | None:
         try:
@@ -483,7 +521,14 @@ class SystemMonitor:
                     celsius = (int(line) / 10.0) - 273.15
                     if 0.0 < celsius < 130.0:
                         temps.append(celsius)
-            return max(temps) if temps else None
+            if temps:
+                self._wmi_failures = 0
+                return max(temps)
+            # Датчик есть, но значений не отдаёт: иначе PowerShell запускался бы вечно.
+            self._wmi_failures += 1
+            if self._wmi_failures >= WMI_MAX_FAILURES:
+                self._wmi_blocked = True
+            return None
         except (OSError, ValueError, subprocess.SubprocessError):
             self._wmi_blocked = True
             return None

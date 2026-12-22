@@ -6,11 +6,15 @@ import ctypes
 import datetime
 import json
 import os
+import queue
 import sys
+import threading
+import time
 import tkinter as tk
+from ctypes import wintypes
 from typing import Any
 
-from system_monitor import SystemMonitor, SystemStats
+from system_monitor import RAM_FALLBACK_PREFIX, SystemMonitor, SystemStats
 from tray_icon import Win32TrayIcon
 
 
@@ -33,6 +37,69 @@ BUNDLE_DIR, DATA_DIR = resolve_app_paths()
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 TRAY_ICO_PATH = os.path.join(DATA_DIR, "tray.ico")
 LOGO_PNG_PATH = os.path.join(BUNDLE_DIR, "vugla_logo.png")
+
+# GetSystemMetrics: границы виртуального экрана (все подключённые мониторы).
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+
+def virtual_screen_bounds() -> tuple[int, int, int, int]:
+    """Возвращает (x, y, ширина, высота) всех мониторов; winfo_* даёт только первый."""
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetSystemMetrics.restype = ctypes.c_int
+        return (
+            user32.GetSystemMetrics(SM_XVIRTUALSCREEN),
+            user32.GetSystemMetrics(SM_YVIRTUALSCREEN),
+            user32.GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            user32.GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    except (AttributeError, OSError):
+        return (0, 0, 0, 0)
+
+
+def clamp_position(x: int, y: int, win_w: int, win_h: int) -> tuple[int, int]:
+    """Держит окно внутри виртуального экрана, не сбрасывая позицию со второго монитора."""
+    sx, sy, sw, sh = virtual_screen_bounds()
+    if sw <= 0 or sh <= 0:
+        return (x, y)
+    min_x, min_y = sx, sy
+    max_x = max(min_x, sx + sw - win_w)
+    max_y = max(min_y, sy + sh - win_h)
+    return (max(min_x, min(x, max_x)), max(min_y, min(y, max_y)))
+
+
+def cfg_int(data: dict[str, Any], key: str, default: int) -> int:
+    """Целое из config.json с защитой от мусора и null."""
+    try:
+        return int(data[key])
+    except (KeyError, TypeError, ValueError):
+        return default
+
+
+def cfg_float(data: dict[str, Any], key: str, default: float) -> float:
+    """Вещественное из config.json с защитой от мусора и null."""
+    try:
+        value = float(data[key])
+    except (KeyError, TypeError, ValueError):
+        return default
+    return value if value == value else default  # NaN тоже уходит в default
+
+
+def cfg_bool(data: dict[str, Any], key: str, default: bool) -> bool:
+    """Логическое из config.json: true/false, 1/0 или строковые варианты."""
+    if key not in data:
+        return default
+    value = data[key]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "да")
+    return default
 
 COLORS = {
     "bg": "#181B22",
@@ -84,6 +151,7 @@ TRANSLATIONS: dict[str, dict[str, Any]] = {
         "gpu_missing": "Видеокарта (не найдена)",
         "gb": "ГБ",
         "na": "н/д",
+        "dec": ",",
         "language": "ЯЗЫК",
         "color": "ЦВЕТ ИНТЕРФЕЙСА",
         "opacity": "Прозрачность",
@@ -117,6 +185,7 @@ TRANSLATIONS: dict[str, dict[str, Any]] = {
         "gpu_missing": "GPU (not found)",
         "gb": "GB",
         "na": "N/A",
+        "dec": ".",
         "language": "LANGUAGE",
         "color": "ACCENT COLOR",
         "opacity": "Opacity",
@@ -150,6 +219,7 @@ TRANSLATIONS: dict[str, dict[str, Any]] = {
         "gpu_missing": "Grafička karta (nije nađena)",
         "gb": "GB",
         "na": "N/D",
+        "dec": ",",
         "language": "JEZIK",
         "color": "BOJA INTERFEJSA",
         "opacity": "Providnost",
@@ -184,7 +254,10 @@ def _apply_win11_round_corners(root: tk.Tk) -> None:
     """Просит DWM Windows 11 скруглить углы окна без рамки."""
     try:
         root.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+        user32 = ctypes.windll.user32
+        # Без restype ctypes усекает 64-битный HWND до c_int, и DWM получает мусор.
+        user32.GetParent.restype = wintypes.HWND
+        hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
         dwm_corner_attr = 33  # DWMWA_WINDOW_CORNER_PREFERENCE
         round_pref = ctypes.c_int(2)  # DWMWCP_ROUND
         ctypes.windll.dwmapi.DwmSetWindowAttribute(
@@ -326,12 +399,17 @@ def format_date_short_ru(now: datetime.datetime) -> str:
     return format_date_short(now, "ru")
 
 
-def format_vram_gb(used_mb: float | None, na_text: str = "н/д") -> str:
+def format_fixed(value: float, digits: int, dec: str = ",") -> str:
+    """Число с локализованным десятичным разделителем (ru/sr — запятая, en — точка)."""
+    return f"{value:.{digits}f}".replace(".", dec)
+
+
+def format_vram_gb(used_mb: float | None, na_text: str = "н/д", dec: str = ",") -> str:
     """Форматирует видеопамять в виде '10,4 gb'."""
     if used_mb is None:
         return na_text
     used_gb = used_mb / 1024.0
-    return f"{used_gb:.1f}".replace(".", ",") + " gb"
+    return format_fixed(used_gb, 1, dec) + " gb"
 
 
 class _TopIconButton:
@@ -905,9 +983,9 @@ class DesktopWidgetApp:
         self.root.configure(bg=COLORS["bg"])
 
         self.config_data = self._load_config()
-        self.topmost = bool(self.config_data.get("topmost", True))
-        self.alpha = max(0.5, min(1.0, float(self.config_data.get("alpha", 0.90))))
-        self.expanded = bool(self.config_data.get("expanded", False))
+        self.topmost = cfg_bool(self.config_data, "topmost", True)
+        self.alpha = max(0.5, min(1.0, cfg_float(self.config_data, "alpha", 0.90)))
+        self.expanded = cfg_bool(self.config_data, "expanded", False)
         self.settings_open = False
         lang_cfg = str(self.config_data.get("lang", "ru"))
         self.lang = lang_cfg if lang_cfg in TRANSLATIONS else "ru"
@@ -923,6 +1001,13 @@ class DesktopWidgetApp:
         self._drag_offset = (0, 0)
         self._after_id: str | None = None
         self._closing = False
+        self._saved_config: dict[str, Any] | None = None
+        # События трея приходят из win32-потока: Tk-вызовы из него недопустимы,
+        # поэтому поток только кладет метки в очередь, а исполняет их mainloop.
+        self._tray_events: queue.Queue[str] = queue.Queue()
+        # Опрос метрик (nvidia-smi, WMI) может занимать секунды — уводим из UI-потока.
+        self._stats_lock = threading.Lock()
+        self._poll_thread: threading.Thread | None = None
 
         self._build_ui()
         self._apply_theme_colors()
@@ -933,14 +1018,15 @@ class DesktopWidgetApp:
         self.tray = Win32TrayIcon(
             tooltip=f"{APP_NAME} {APP_VERSION}",
             ico_path=TRAY_ICO_PATH,
-            on_toggle=lambda: self.root.after(0, self.toggle_visibility),
-            on_toggle_topmost=lambda: self.root.after(0, self.toggle_topmost),
-            on_exit=lambda: self.root.after(0, self.exit_app),
+            on_toggle=lambda: self._tray_events.put("toggle"),
+            on_toggle_topmost=lambda: self._tray_events.put("topmost"),
+            on_exit=lambda: self._tray_events.put("exit"),
             is_visible_fn=lambda: self.visible,
             is_topmost_fn=lambda: self.topmost,
         )
         self.tray.start()
 
+        self._start_poll_thread()
         self._tick()
 
     def _load_config(self) -> dict[str, Any]:
@@ -963,6 +1049,10 @@ class DesktopWidgetApp:
             "lang": self.lang,
             "theme": self.theme,
         }
+        # Клик по настройкам тоже вызывает сохранение: пишем только при изменениях.
+        if data == self._saved_config:
+            return
+        self._saved_config = data
         try:
             os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
             with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
@@ -979,18 +1069,20 @@ class DesktopWidgetApp:
 
     def _apply_initial_position(self) -> None:
         self.root.update_idletasks()
-        screen_w = self.root.winfo_screenwidth()
-        screen_h = self.root.winfo_screenheight()
+        sx, sy, sw, sh = virtual_screen_bounds()
+        if sw <= 0 or sh <= 0:
+            sx, sy = 0, 0
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
         win_w = max(self._current_target_width(), self.root.winfo_reqwidth())
         win_h = self.root.winfo_reqheight()
 
-        default_x = max(16, screen_w - win_w - 24)
-        default_y = 24
+        default_x = sx + max(16, sw - win_w - 24)
+        default_y = sy + 24
 
-        x = int(self.config_data.get("x", default_x))
-        y = int(self.config_data.get("y", default_y))
-        x = max(0, min(x, max(0, screen_w - win_w)))
-        y = max(0, min(y, max(0, screen_h - win_h)))
+        x = cfg_int(self.config_data, "x", default_x)
+        y = cfg_int(self.config_data, "y", default_y)
+        x, y = clamp_position(x, y, win_w, win_h)
         self.root.geometry(f"{win_w}x{win_h}+{x}+{y}")
 
     def _build_ui(self) -> None:
@@ -1446,16 +1538,13 @@ class DesktopWidgetApp:
         if self.settings_open:
             self._sync_settings_card()
             self.root.update_idletasks()
-        screen_w = self.root.winfo_screenwidth()
-        screen_h = self.root.winfo_screenheight()
         old_right = self.root.winfo_x() + self.root.winfo_width()
         old_y = self.root.winfo_y()
 
         new_w = max(self._current_target_width(), self.root.winfo_reqwidth())
         new_h = self.root.winfo_reqheight()
         new_x = (old_right - new_w) if anchor_right else self.root.winfo_x()
-        new_x = max(0, min(new_x, max(0, screen_w - new_w)))
-        new_y = max(0, min(old_y, max(0, screen_h - new_h)))
+        new_x, new_y = clamp_position(new_x, old_y, new_w, new_h)
         self.root.geometry(f"{new_w}x{new_h}+{new_x}+{new_y}")
 
     def toggle_expanded(self) -> None:
@@ -1474,7 +1563,9 @@ class DesktopWidgetApp:
         if self.settings_open:
             self.settings_dropdown.pack(fill="x", pady=(6, 0))
 
-        self._update_stats(self.monitor.read())
+        stats = self._get_stats()
+        if stats is not None:
+            self._update_stats(stats)
         self._reflow_window(anchor_right=True)
         self._save_config()
 
@@ -1501,7 +1592,9 @@ class DesktopWidgetApp:
             self.root.lift()
             self.visible = True
             self._update_clock()
-            self._update_stats(self.monitor.read())
+            stats = self._get_stats()
+            if stats is not None:
+                self._update_stats(stats)
 
     def toggle_visibility(self) -> None:
         if self.visible:
@@ -1524,10 +1617,12 @@ class DesktopWidgetApp:
             self._save_config()
 
     def reset_position(self) -> None:
-        screen_w = self.root.winfo_screenwidth()
+        sx, sy, sw, _sh = virtual_screen_bounds()
+        if sw <= 0:
+            sx, sw = 0, self.root.winfo_screenwidth()
         win_w = max(self._current_target_width(), self.root.winfo_reqwidth())
-        x = max(16, screen_w - win_w - 24)
-        self.root.geometry(f"+{x}+24")
+        x, y = clamp_position(sx + max(16, sw - win_w - 24), sy + 24, win_w, self.root.winfo_reqheight())
+        self.root.geometry(f"+{x}+{y}")
         self._save_config()
 
     def _update_clock(self) -> None:
@@ -1573,7 +1668,7 @@ class DesktopWidgetApp:
         if not self.expanded:
             self.cpu_box.update(stats.cpu_percent, f"{stats.cpu_percent:.0f}%")
             self.ram_box.update(stats.ram_percent, f"{stats.ram_percent:.0f}%")
-            self.vram_box.update(vram_pct, format_vram_gb(stats.gpu_vram_used_mb, tr["na"]))
+            self.vram_box.update(vram_pct, format_vram_gb(stats.gpu_vram_used_mb, tr["na"], tr["dec"]))
             return
 
         temp_str = f"t°: {stats.cpu_temp_c:.0f}°C" if stats.cpu_temp_c is not None else f"t°: {tr['na']}"
@@ -1584,14 +1679,15 @@ class DesktopWidgetApp:
             temp_str,
         )
 
+        dec = tr["dec"]
         ram_title = stats.ram_name
-        if ram_title.startswith("Оперативная память ("):
+        if ram_title.startswith(RAM_FALLBACK_PREFIX):
             ram_title = f"{tr['ram_fallback']} ({stats.ram_total_gb:.0f} {tr['gb']})"
         self.detail_ram_bar.update(
             stats.ram_percent,
             ram_title,
             f"{tr['used']}: {stats.ram_percent:.0f}%",
-            f"{stats.ram_used_gb:.1f} / {stats.ram_total_gb:.0f} {tr['gb']}",
+            f"{format_fixed(stats.ram_used_gb, 1, dec)} / {format_fixed(stats.ram_total_gb, 0, dec)} {tr['gb']}",
         )
 
         gpu_title = stats.gpu_name or tr["gpu_missing"]
@@ -1609,7 +1705,10 @@ class DesktopWidgetApp:
         if stats.gpu_vram_used_mb is not None and stats.gpu_vram_total_mb is not None:
             used_gb = stats.gpu_vram_used_mb / 1024.0
             total_gb = stats.gpu_vram_total_mb / 1024.0
-            vram_right = f"{used_gb:.1f} / {total_gb:.0f} {tr['gb']}".replace(".", ",")
+            dec = tr["dec"]
+            vram_right = (
+                f"{format_fixed(used_gb, 1, dec)} / {format_fixed(total_gb, 0, dec)} {tr['gb']}"
+            )
             vram_left = f"{tr['used']}: {vram_pct:.0f}%"
         else:
             vram_left = f"{tr['used']}: {tr['na']}"
@@ -1619,12 +1718,53 @@ class DesktopWidgetApp:
         )
         self._sync_disks_ui(stats)
 
+    def _start_poll_thread(self) -> None:
+        self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True)
+        self._poll_thread.start()
+
+    def _poll_loop(self) -> None:
+        # read() может запускать PowerShell/nvidia-smi: делаем это вне mainloop,
+        # чтобы окно не подвисало и часы не отставали.
+        while not self._closing:
+            try:
+                stats = self.monitor.read()
+            except Exception:
+                stats = None
+            if stats is not None:
+                with self._stats_lock:
+                    self._last_stats = stats
+            time.sleep(1.0)
+
+    def _get_stats(self) -> SystemStats | None:
+        with self._stats_lock:
+            return self._last_stats
+
+    def _drain_tray_events(self) -> None:
+        # Исполняет события трея в потоке Tk; очередь наполняет win32-поток.
+        for _ in range(8):
+            try:
+                event = self._tray_events.get_nowait()
+            except queue.Empty:
+                return
+            if event == "toggle":
+                self.toggle_visibility()
+            elif event == "topmost":
+                self.toggle_topmost()
+            elif event == "exit":
+                self.exit_app()
+                return
+
     def _tick(self) -> None:
+        if self._closing:
+            return
+        self._drain_tray_events()
         if self._closing:
             return
         if self.visible:
             self._update_clock()
-            self._update_stats(self.monitor.read())
+            stats = self._get_stats()
+            if stats is not None:
+                self._update_stats(stats)
         self._after_id = self.root.after(1000, self._tick)
 
     def exit_app(self) -> None:
@@ -1637,6 +1777,8 @@ class DesktopWidgetApp:
             except tk.TclError:
                 pass
         self._save_config()
+        if self._poll_thread is not None:
+            self._poll_thread.join(timeout=2.0)
         self.tray.stop()
         self.monitor.close()
         self.root.destroy()

@@ -216,11 +216,23 @@ class Win32TrayIcon:
 
         self._hwnd: int | None = None
         self._hicon: int | None = None
+        self._taskbar_created = 0
+        self._stopping = False
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
         self._wndproc_ref = WNDPROC(self._wnd_proc)
 
     def _configure_win32_types(self) -> None:
+        # Без restype ctypes усекает 64-битные HANDLE/HINSTANCE до c_int.
+        self._kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+        self._user32.RegisterWindowMessageW.restype = wintypes.UINT
+        self._user32.PostMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        self._user32.PostMessageW.restype = wintypes.BOOL
         self._user32.DefWindowProcW.argtypes = [
             wintypes.HWND,
             wintypes.UINT,
@@ -244,11 +256,20 @@ class Win32TrayIcon:
         self._ready.wait(timeout=2.0)
 
     def stop(self) -> None:
-        if self._hwnd:
-            self._user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
-            self._hwnd = None
+        # Хэндл обнуляет поток трея после DestroyWindow: иначе повторный stop()
+        # шлёт WM_CLOSE в уже уничтоженное окно и NIM_DELETE не выполняется.
+        if self._stopping or not self._hwnd:
+            return
+        self._stopping = True
+        self._user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.5)
 
     def _wnd_proc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        if self._taskbar_created and msg == self._taskbar_created:
+            self._remove_tray_icon(hwnd)
+            self._add_tray_icon(hwnd)
+            return 0
         if msg == WM_TRAYICON:
             event = lparam & 0xFFFF
             if event == WM_LBUTTONUP:
@@ -259,6 +280,7 @@ class Win32TrayIcon:
         if msg == WM_CLOSE:
             self._remove_tray_icon(hwnd)
             self._user32.DestroyWindow(hwnd)
+            self._hwnd = None
             return 0
         if msg == WM_DESTROY:
             self._user32.PostQuitMessage(0)
@@ -332,6 +354,9 @@ class Win32TrayIcon:
     def _run_loop(self) -> None:
         hinst = self._kernel32.GetModuleHandleW(None)
         class_name = f"Win11WidgetTrayClass_{os.getpid()}"
+        #Explorer сообщает об этом сообщении после перезапуска: без повторного
+        #NIM_ADD иконка виджета исчезает из трея до следующей перезагрузки.
+        self._taskbar_created = self._user32.RegisterWindowMessageW("TaskbarCreated")
 
         wc = _WNDCLASSEXW()
         wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
